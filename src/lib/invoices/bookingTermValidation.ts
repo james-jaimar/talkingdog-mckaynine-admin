@@ -21,3 +21,19 @@ export function validateBookingsForInvoiceTerm(
 
   return null;
 }
+
+/** Fetched bookings are already scoped to the handler, branch and confirmed status. */
+export function validateCustomInvoiceBookingLinks(
+  selectedIds: string[],
+  eligibleBookings: BookingTermLike[],
+  invoiceTermId?: string | null
+): string | null {
+  if (!invoiceTermId) return "Select an active term before creating the invoice";
+  if (selectedIds.some(id => !eligibleBookings.some(booking => booking.id === id))) {
+    return "A selected class booking is no longer available for this handler and branch. Please select it again";
+  }
+  return validateBookingsForInvoiceTerm(
+    eligibleBookings.filter(booking => selectedIds.includes(booking.id)),
+    invoiceTermId
+  );
+}

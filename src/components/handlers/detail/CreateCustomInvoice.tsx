@@ -1,6 +1,6 @@
 
 import { useState, useEffect } from "react";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Form, FormField, FormItem, FormLabel, FormControl, FormMessage } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { useBranch } from "@/context/BranchContext";
 import { useTerm } from "@/context/TermContext";
 import { format } from "date-fns";
+import { validateCustomInvoiceBookingLinks } from "@/lib/invoices/bookingTermValidation";
 
 interface CreateCustomInvoiceProps {
   open: boolean;
@@ -49,13 +50,14 @@ export function CreateCustomInvoice({
   onSuccess 
 }: CreateCustomInvoiceProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   const { generateInvoiceNumber, createInvoice } = useInvoices();
   const { currentBranch } = useBranch();
-  const { termData } = useTerm();
+  const { termData, selectedYear, isTermLoading } = useTerm();
 
-  // Fetch client's active bookings with class details
-  const { data: clientBookings } = useQuery({
-    queryKey: ['client-bookings-for-invoice', clientId],
+  // The selected invoice term, not the calendar date, determines eligible bookings.
+  const { data: clientBookings, isFetching: isBookingsLoading, error: bookingsError } = useQuery({
+    queryKey: ['client-bookings-for-invoice', clientId, currentBranch?.id, termData?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from('bookings')
@@ -64,22 +66,26 @@ export function CreateCustomInvoice({
           dog_id,
           class_schedule_id,
           dogs:dog_id (id, name),
-          class_schedules:class_schedule_id (
+          class_schedules:class_schedule_id!inner (
             id,
             start_time,
+            term_id,
             class_id,
-            classes:class_id (
-              id, name, class_type, io_inventory_code
+            classes:class_id!inner (
+              id, name, class_type, io_inventory_code, branch_id
             )
           )
         `)
         .eq('client_id', clientId)
-        .eq('status', 'confirmed');
+        .eq('status', 'confirmed')
+        .eq('class_schedules.term_id', termData.id)
+        .eq('class_schedules.classes.branch_id', currentBranch.id);
 
       if (error) throw error;
       return data;
     },
-    enabled: open && !!clientId,
+    enabled: open && !!clientId && !!currentBranch?.id && !!termData?.id && !isTermLoading,
+    refetchOnWindowFocus: false,
   });
 
   const form = useForm<InvoiceFormValues>({
@@ -105,16 +111,22 @@ export function CreateCustomInvoice({
     }
   };
 
-  // Auto-link to the only active booking (if exactly one) when the dialog opens.
+  // Clear stale links after changing branch/term; preserve manually entered billing fields.
+  useEffect(() => {
+    const items = form.getValues("items") || [];
+    items.forEach((_, index) => form.setValue(`items.${index}.booking_id`, ""));
+  }, [currentBranch?.id, termData?.id, clientId, form]);
+
+  // Auto-link to the only eligible booking (if exactly one) when the dialog opens.
   // Top-up invoices on enrolled handlers were getting saved unlinked, landing as
   // "Unallocated" in the franchise report — pre-selecting makes the right path the default.
   useEffect(() => {
-    if (!open || !clientBookings || clientBookings.length !== 1) return;
+    if (!open || isTermLoading || isBookingsLoading || !clientBookings || clientBookings.length !== 1) return;
     const items = form.getValues("items") || [];
     if (items.length !== 1 || items[0].booking_id) return;
     handleBookingSelect(clientBookings[0].id, 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, clientBookings]);
+  }, [open, clientBookings, isTermLoading, isBookingsLoading]);
 
   const handleBookingSelect = (bookingId: string, index: number) => {
     if (bookingId === "none") {
@@ -142,12 +154,32 @@ export function CreateCustomInvoice({
     const time = schedule?.start_time ? format(new Date(schedule.start_time), "HH:mm") : "";
     const className = cls?.name || cls?.class_type || "Unknown class";
     const dogName = dog?.name || "";
-    return `${time} ${className}${dogName ? ` - ${dogName}` : ""}`;
+    return `[Term ${termData?.term_number}, ${selectedYear}] ${time} ${className}${dogName ? ` - ${dogName}` : ""}`;
   };
 
   const handleCreateInvoice = async (values: InvoiceFormValues) => {
     try {
       setIsSubmitting(true);
+
+      if (!currentBranch?.id || isTermLoading || !termData?.id) {
+        throw new Error("Select a branch and term before creating the invoice");
+      }
+
+      // Recheck selected links on save, including ones stale since the picker loaded.
+      const bookingIds = [...new Set(values.items.map(item => item.booking_id).filter(Boolean))];
+      let selectedBookings = [];
+      if (bookingIds.length) {
+        const { data, error } = await supabase.from('bookings')
+          .select('id, class_schedules:class_schedule_id!inner(term_id, classes:class_id!inner(branch_id))')
+          .in('id', bookingIds)
+          .eq('client_id', clientId)
+          .eq('status', 'confirmed')
+          .eq('class_schedules.classes.branch_id', currentBranch.id);
+        if (error) throw error;
+        selectedBookings = data || [];
+      }
+      const bookingError = validateCustomInvoiceBookingLinks(bookingIds, selectedBookings, termData.id);
+      if (bookingError) throw new Error(bookingError);
       
       const invoiceNumber = await generateInvoiceNumber();
       
@@ -201,10 +233,21 @@ export function CreateCustomInvoice({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+      <DialogContent ref={setPortalContainer} className="sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle>Create Custom Invoice for {clientName}</DialogTitle>
+          <DialogDescription>
+            Invoice term: {termData ? `Term ${termData.term_number}, ${selectedYear}` : "Select a term"}.
+            {" "}Only confirmed class bookings in this term and branch are available.
+          </DialogDescription>
         </DialogHeader>
+        {isTermLoading || isBookingsLoading ? (
+          <p role="status" className="text-sm text-muted-foreground">Loading class bookings…</p>
+        ) : bookingsError ? (
+          <p role="alert" className="text-sm text-destructive">Unable to load class bookings. Close and reopen this window to retry.</p>
+        ) : clientBookings?.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No confirmed class bookings in this term. General billing remains available; for a class payment, enrol the handler in this term first.</p>
+        ) : null}
         
         <Form {...form}>
           <form onSubmit={form.handleSubmit(handleCreateInvoice)} className="space-y-6">
@@ -269,7 +312,7 @@ export function CreateCustomInvoice({
                                   <SelectValue placeholder="Select a class booking" />
                                 </SelectTrigger>
                               </FormControl>
-                              <SelectContent>
+                              <SelectContent portalContainer={portalContainer}>
                                 <SelectItem value="none">No link (general billing)</SelectItem>
                                 {clientBookings.map((booking) => (
                                   <SelectItem key={booking.id} value={booking.id}>
@@ -403,7 +446,7 @@ export function CreateCustomInvoice({
               </Button>
               <Button 
                 type="submit" 
-                disabled={isSubmitting}
+                disabled={isSubmitting || isTermLoading || isBookingsLoading || !!bookingsError || !termData?.id || !currentBranch?.id}
               >
                 {isSubmitting ? (
                   <>

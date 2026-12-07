@@ -95,6 +95,27 @@ function fairShareRewrittenItems(): CanonicalInvoiceItem[] {
 }
 
 describe("buildCanonicalCommissionLines", () => {
+  it("includes all three monthly Working Trials payments for one booking and pays Steve R864", () => {
+    const schedule: CanonicalSchedule = {
+      id: "term-4-working-trials", trainer_id: "steve",
+      classes: { ...elementarySchedule.classes, id: "working-trials", name: "15h00 Working Trials" },
+    };
+    const monthlyItems: CanonicalInvoiceItem[] = ["2026-10", "2026-11", "2026-12"].map((month, index) => ({
+      id: `monthly-item-${index}`, invoice_id: `monthly-invoice-${index}`,
+      booking_id: "benjamin-term-4", amount: 720, item_type: "course_fee",
+      invoices: { id: `monthly-invoice-${index}`, status: "paid", subtotal: 720,
+        monetary_discount: 0, branch_id: "delta", franchise_report_month: month },
+    }));
+    const lines = buildCanonicalCommissionLines(monthlyItems, [{
+      id: "benjamin-term-4", client_id: "benjamin", class_schedule_id: schedule.id, class_schedules: schedule,
+    }], [schedule], "delta");
+    expect(lines).toHaveLength(3);
+    expect(lines.map(line => line.periodKey)).toEqual(["2026-10", "2026-11", "2026-12"]);
+    expect(lines.every(line => line.trainerId === "steve" && line.trainerCommission === 288)).toBe(true);
+    expect(lines.reduce((sum, line) => sum + line.netAmount, 0)).toBe(2160);
+    expect(lines.reduce((sum, line) => sum + line.trainerCommission, 0)).toBe(864);
+  });
+
   it("applies each trainer's own commission rate to the already-rewritten line amount", () => {
     const lines = buildCanonicalCommissionLines(fairShareRewrittenItems(), bookings, [], "delta");
     const puppyLine = lines.find((line) => line.itemId === "puppy-item");
